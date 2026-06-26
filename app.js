@@ -22,6 +22,86 @@ function log(message, kind = 'info') {
   $('messages').scrollTop = $('messages').scrollHeight;
 }
 
+function parseCandidate(candidateStr) {
+  if (!candidateStr) return null;
+  const parts = candidateStr.split(' ');
+  if (parts.length < 8) return null;
+  const protocol = parts[2];
+  const ip = parts[4];
+  const port = parts[5];
+  const typeIndex = parts.indexOf('typ');
+  const type = typeIndex !== -1 ? parts[typeIndex + 1] : 'unknown';
+  
+  let raddr = '';
+  let rport = '';
+  const raddrIndex = parts.indexOf('raddr');
+  if (raddrIndex !== -1) {
+    raddr = parts[raddrIndex + 1];
+  }
+  const rportIndex = parts.indexOf('rport');
+  if (rportIndex !== -1) {
+    rport = parts[rportIndex + 1];
+  }
+  
+  return { protocol, ip, port, type, raddr, rport };
+}
+
+function logCandidate(prefix, candidateObj) {
+  if (!candidateObj) return;
+  const typeMap = {
+    host: '主机内网 (host)',
+    srflx: '公网反射/STUN映射 (srflx)',
+    prflx: '对端反射 (prflx)',
+    relay: '中继服务器 (relay)'
+  };
+  const typeDesc = typeMap[candidateObj.type] || candidateObj.type;
+  let detail = `[${typeDesc}] IP: ${candidateObj.ip}, 端口: ${candidateObj.port}, 协议: ${candidateObj.protocol.toUpperCase()}`;
+  if (candidateObj.raddr && candidateObj.rport) {
+    detail += ` (关联局域网: ${candidateObj.raddr}:${candidateObj.rport})`;
+  }
+  log(`${prefix} ${detail}`, 'info');
+}
+
+async function showActiveConnectionInfo(peerId, pc) {
+  try {
+    // 等待一小会儿，确保统计数据更新
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const stats = await pc.getStats();
+    let activePair = null;
+    stats.forEach(report => {
+      if (report.type === 'candidate-pair' && report.selected) {
+        activePair = report;
+      }
+    });
+    
+    if (activePair) {
+      const localCandidate = stats.get(activePair.localCandidateId);
+      const remoteCandidate = stats.get(activePair.remoteCandidateId);
+      if (localCandidate && remoteCandidate) {
+        const localTypeDesc = {
+          host: '本机内网 IP',
+          srflx: '公网反射 IP (STUN)',
+          prflx: '对端反射 IP',
+          relay: 'TURN 中继 IP'
+        }[localCandidate.candidateType] || localCandidate.candidateType;
+        
+        const remoteTypeDesc = {
+          host: '对端内网 IP',
+          srflx: '公网反射 IP (STUN)',
+          prflx: '对端反射 IP',
+          relay: 'TURN 中继 IP'
+        }[remoteCandidate.candidateType] || remoteCandidate.candidateType;
+
+        log(`[打洞成功] 已激活物理连接通路：`, 'system');
+        log(`-> 本地出口: [${localTypeDesc}] ${localCandidate.ip}:${localCandidate.port} (协议: ${localCandidate.protocol.toUpperCase()})`, 'system');
+        log(`-> 远程入口: [${remoteTypeDesc}] ${remoteCandidate.ip}:${remoteCandidate.port} (协议: ${remoteCandidate.protocol.toUpperCase()})`, 'system');
+      }
+    }
+  } catch (err) {
+    log(`获取连接详细统计失败: ${err.message}`, 'warn');
+  }
+}
+
 function setStatus(text) {
   $('status').textContent = text;
 }
@@ -40,13 +120,24 @@ function getPeer(peerId) {
     const entry = { pc, channels: {}, connected: false, tunnelOnly: false };
 
     pc.onicecandidate = ({ candidate }) => {
-      if (candidate) sendSignal({ type: 'ice', to: peerId, candidate });
+      if (candidate) {
+        sendSignal({ type: 'ice', to: peerId, candidate });
+        const parsed = parseCandidate(candidate.candidate);
+        logCandidate(`[本地 ICE 候选]`, parsed);
+      }
     };
     pc.onconnectionstatechange = () => {
       setStatus(`${peerId}: ${pc.connectionState}`);
+      log(`与 ${peerId} 的连接状态变更: ${pc.connectionState}`, 'system');
       if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
         entry.tunnelOnly = true;
         log(`与 ${peerId} 打洞失败或断开，将使用服务器隧道。`, 'warn');
+      }
+    };
+    pc.oniceconnectionstatechange = () => {
+      log(`与 ${peerId} 的 ICE 连接状态变更: ${pc.iceConnectionState}`, 'system');
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        showActiveConnectionInfo(peerId, pc);
       }
     };
     pc.ondatachannel = ({ channel }) => bindChannel(peerId, channel, entry);
@@ -75,27 +166,32 @@ async function callPeer(peerId) {
   const offer = await entry.pc.createOffer();
   await entry.pc.setLocalDescription(offer);
   sendSignal({ type: 'offer', to: peerId, sdp: entry.pc.localDescription });
-  log(`已向 ${peerId} 发起 WebRTC 打洞。`, 'system');
+  log(`已向 ${peerId} 发送 Local Offer 描述，等待对方响应。`, 'system');
 }
 
 async function handleOffer(data) {
   state.selectedPeer = data.from;
   const entry = getPeer(data.from);
+  log(`收到来自 ${data.from} 的 Offer 请求。`, 'system');
   await entry.pc.setRemoteDescription(data.sdp);
   const answer = await entry.pc.createAnswer();
   await entry.pc.setLocalDescription(answer);
   sendSignal({ type: 'answer', to: data.from, sdp: entry.pc.localDescription });
-  log(`已响应 ${data.from} 的连接请求。`, 'system');
+  log(`已创建 Local Answer 描述并发送给 ${data.from}。`, 'system');
 }
 
 async function handleAnswer(data) {
+  log(`收到来自 ${data.from} 的 Answer 响应，准备设置 Remote Description。`, 'system');
   await getPeer(data.from).pc.setRemoteDescription(data.sdp);
   log(`${data.from} 已接受连接。`, 'system');
 }
 
 async function handleIce(data) {
   try {
-    await getPeer(data.from).pc.addIceCandidate(data.candidate);
+    const entry = getPeer(data.from);
+    await entry.pc.addIceCandidate(data.candidate);
+    const parsed = parseCandidate(data.candidate.candidate);
+    logCandidate(`[接收远程 ICE 候选来自 ${data.from}]`, parsed);
   } catch (error) {
     log(`添加 ICE 候选失败：${error.message}`, 'error');
   }

@@ -79,7 +79,8 @@ async def unregister(ws: WebSocketServerProtocol) -> None:
             await broadcast_peers(client.group)
         else:
             groups.pop(client.group, None)
-    LOG.info("client left id=%s group=%s", client.id, client.group)
+    ip, port = ws.remote_address if ws.remote_address else ("unknown", 0)
+    LOG.info("Client left: id=%s group=%s socket_address=%s:%s", client.id, client.group, ip, port)
 
 
 async def route_signal(sender: Client, data: dict[str, Any]) -> None:
@@ -91,6 +92,41 @@ async def route_signal(sender: Client, data: dict[str, Any]) -> None:
     payload = {k: v for k, v in data.items() if k not in {"to"}}
     payload["from"] = sender.id
     await send(target, payload)
+
+    msg_type = data.get("type", "unknown")
+    sender_ip, sender_port = sender.ws.remote_address if sender.ws.remote_address else ("unknown", 0)
+    target_ip, target_port = target.ws.remote_address if target.ws.remote_address else ("unknown", 0)
+
+    LOG.info(
+        "Routing %s: from %s (%s:%s) to %s (%s:%s)",
+        msg_type, sender.id, sender_ip, sender_port, target.id, target_ip, target_port
+    )
+
+    if msg_type == "ice":
+        candidate_info = data.get("candidate", {})
+        candidate_str = candidate_info.get("candidate", "") if isinstance(candidate_info, dict) else ""
+        if candidate_str:
+            try:
+                parts = candidate_str.split()
+                if len(parts) >= 8:
+                    proto = parts[2]
+                    cand_ip = parts[4]
+                    cand_port = parts[5]
+                    cand_type = parts[7]
+
+                    type_desc = {
+                        "host": "内网(host)",
+                        "srflx": "公网反射(srflx)",
+                        "prflx": "对端反射(prflx)",
+                        "relay": "中继(relay)"
+                    }.get(cand_type, cand_type)
+
+                    LOG.info(
+                        "  [ICE Candidate Detail] Type: %s, Protocol: %s, Address: %s:%s",
+                        type_desc, proto.upper(), cand_ip, cand_port
+                    )
+            except Exception:
+                pass
 
 
 async def handle_message(ws: WebSocketServerProtocol, raw: str) -> None:
@@ -113,7 +149,8 @@ async def handle_message(ws: WebSocketServerProtocol, raw: str) -> None:
         members[client_id] = client
         await send(client, {"type": "joined", "id": client.id, "group": group})
         await broadcast_peers(group)
-        LOG.info("client joined id=%s group=%s", client.id, group)
+        ip, port = ws.remote_address if ws.remote_address else ("unknown", 0)
+        LOG.info("Client joined: id=%s group=%s socket_address=%s:%s name=%s", client.id, group, ip, port, client.name)
         return
 
     sender = clients.get(ws)
