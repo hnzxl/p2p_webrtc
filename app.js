@@ -270,4 +270,5 @@ $('connectBtn').onclick = connect;
 $('refreshBtn').onclick = () => sendSignal({ type: 'refresh' });
 $('sendBtn').onclick = sendMessage;
 $('messageInput').onkeydown = (event) => { if (event.key === 'Enter') sendMessage(); };
-$('serverUrl').value = location.protocol === 'https:' ? 'wss://your-server.example/ws' : 'ws://127.0.0.1:8765';
+$('serverUrl').value = 'ws://170.106.158.103:21701';
+$('groupId').value = 'arges';
